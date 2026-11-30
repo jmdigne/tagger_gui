@@ -373,7 +373,8 @@ class MainWindow(QMainWindow):
 
         btn_refresh = QPushButton("↻  Rafraîchir tableau")
         btn_refresh.setFixedHeight(32)
-        btn_refresh.clicked.connect(self._refresh_table)
+        # V2.5.9  Le clic vide le Log puis rafraîchit le tableau
+        btn_refresh.clicked.connect(self._on_refresh_clicked)
         vbox.addWidget(btn_refresh)
 
         # --- Groupe : Images album ---
@@ -464,6 +465,21 @@ class MainWindow(QMainWindow):
         )
         if path:
             self.inp_folder.setText(path)
+
+    def _on_refresh_clicked(self):
+        """Bouton « Rafraîchir tableau » : vide la fenêtre Log puis rafraîchit le tableau.
+
+        V2.5.9  Slot dédié au clic uniquement : _refresh_table() reste appelée
+        telle quelle par _on_finished() (le Log du tagger n'est donc pas effacé
+        après une exécution).
+        Le clic est ignoré tant que l'analyse qualité (bouton « Q ») tourne.
+        """
+        if self._quality_worker is not None and self._quality_worker.isRunning():
+            return  # analyse qualité en cours : on ne touche pas au Log
+
+        self.log_edit.clear()
+        self._append_log("<b style='color:#2196F3'>↻ Tableau rafraîchi</b>")
+        self._refresh_table()
 
     def _check_quality(self):
         """Bouton Qualité : analyse les MP3 du « Dossier audio » (résultats dans le Log)."""
