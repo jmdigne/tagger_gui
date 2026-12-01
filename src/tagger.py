@@ -14,7 +14,7 @@
     - Pas de gestion de la pagination cr le nombre de release retournee doit etre faible
 
 positional arguments:
-  BARCODE               Le code-barre de l"album CD (obligatoire)
+  BARCODE               Le code-barre de l"album CD (obligatoire, sauf avec --detect-type)
 
 options:
   -h, --help            show this help message and exit
@@ -85,6 +85,9 @@ options:
     V2.5.7  Fix #17 run_tagger.sh missing
     V2.5.8  Test Dev git banch
     V2.5.9  Fix Issue #22 Modify Button clear the log Window
+    V2.6.0  Detection du TYPE d'album (ALBUM_TYPE = NORMAL / MULTI / COMPILATION) avant tagging
+            + option --detect-type : detecte uniquement le type d'album du dossier -f, l'affiche et quitte
+            (utilisee par tagger_gui.py au rafraichissement du tableau)
 """
 
 import shutil
@@ -116,12 +119,15 @@ from typing import Dict, List, Union, Optional, Any
 # V1.3.7 set file permissions
 import stat
 
+# V2.6.0 detection du type d'album (normalisation des noms d'artistes)
+import re
+
 # V2.3    Fix bug #24 pb de caractères non latin1 dans une string mutagen
 # V2.3.2  Fix bug #24 pb de caractères non latin1 dans une string mutagen back to V2.2.1 remove unidecode EasyMP3 --> EasyID3
 # from unidecode import unidecode
 
 # --- Variable Globales -----------------------------------------------------------------------
-VERSION = "V2.5.9"
+VERSION = "V2.6.0"
 DISCOGS_API_URL = "https://api.discogs.com"
 # Le token Discogs n'est plus code en dur : il est fourni par la variable d'environnement
 # DISCOGS_TOKEN (cas du lancement depuis tagger_gui.py) ou TOKEN_DISCOGS (optionnelle) ou saisi via une boite de dialogue
@@ -147,6 +153,24 @@ INTERPRETE = ""
 ALBUM_FORCE = "default"
 # V2.5.6  Artiste de l'album force ("default" = meme valeur que l'artiste du morceau)
 ALBUM_ARTIST_FORCE = "default"
+
+# V2.6.0  Type d'album detecte AVANT tagging, a partir des tags des MP3 initiaux
+#   NORMAL      : un seul artiste pour tout l'album
+#   MULTI       : au moins 2 artistes differents, mais moins de 3 groupes d'artistes sans rapport
+#   COMPILATION : au moins 3 morceaux avec des artistes completement differents,
+#                 ou tag AlbumArtist / Compilation (TCMP) / Discogs indiquant "Various"
+ALBUM_TYPE_NORMAL = "NORMAL"
+ALBUM_TYPE_MULTI = "MULTI"
+ALBUM_TYPE_COMPILATION = "COMPILATION"
+ALBUM_TYPE = ALBUM_TYPE_NORMAL
+ALBUM_TYPE_INFO = {}  # details de la detection (nb d'artistes, raison...)
+# Noms d'artiste d'album qui signalent une compilation
+_VARIOUS_NAMES = {"various", "various artists", "va", "v.a.", "divers", "artistes divers", "compilation"}
+# Separateurs de co-artistes : "A & B", "A feat. B", "A, B", "A et B"...
+_ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:&|;|/|,|\+)\s*|\s+(?:feat\.?|featuring|ft\.?|et|and|with|avec|x)\s+",
+    re.IGNORECASE,
+)
 
 
 def ask_discogs_token() -> str:
@@ -210,7 +234,19 @@ def cmdline_args():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        dest="BARCODE", type=str, help='Le code-barre de l"album CD (obligatoire)'
+        dest="BARCODE",
+        type=str,
+        nargs="?",
+        default="",
+        help='Le code-barre de l"album CD (obligatoire, sauf avec --detect-type)',
+    )
+    # V2.6.0  Detection seule du type d'album (sans Discogs, sans modification)
+    parser.add_argument(
+        "--detect-type",
+        dest="DETECT_TYPE",
+        action="store_true",
+        help="Detecte uniquement le type d'album (NORMAL / MULTI / COMPILATION) du dossier -f, "
+        "l'affiche et quitte (aucun appel Discogs, aucune modification)",
     )
     parser.add_argument(
         "-f",
@@ -461,6 +497,133 @@ def get_subtrack(tracklist_list):
         return tracklist_list
 
     return merge_tracklist_list
+
+
+# V2.6.0  Detection du type d'album ------------------------------------------------------
+def normalize_artist_names(artist) -> List[str]:
+    """Decoupe un champ artiste en noms individuels normalises (casefold, sans espaces en trop).
+
+    "Simon & Garfunkel" -> ["simon", "garfunkel"] ; "" ou None -> [].
+    """
+    if not isinstance(artist, str):
+        return []
+    names = []
+    for part in _ARTIST_SPLIT_RE.split(artist):
+        name = " ".join(part.split()).casefold()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def format_artist_display(artist) -> str:
+    """Forme normalisee d'affichage : co-artistes separes par ' & ' (casse d'origine conservee)."""
+    if not isinstance(artist, str):
+        return ""
+    parts = [" ".join(p.split()) for p in _ARTIST_SPLIT_RE.split(artist)]
+    return " & ".join(p for p in parts if p)
+
+
+def detect_album_type(artists, albumartists=None, compilation_flags=None):
+    """Determine le type d'album a partir des tags des fichiers (un element par piste).
+
+    Regles :
+        1. COMPILATION si un artiste d'album vaut "Various Artists" / "VA" / ...,
+           ou si le tag Compilation (TCMP) vaut 1 sur au moins une piste
+        2. sinon on regroupe les pistes qui partagent au moins un artiste :
+             - 3 groupes ou plus (au moins 3 morceaux avec des artistes
+               completement differents)          -> COMPILATION
+             - au moins 2 artistes differents    -> MULTI
+             - un seul artiste pour tout l'album -> NORMAL
+        Les pistes sans artiste sont ignorees ; aucun artiste du tout -> NORMAL.
+
+    Args:
+        artists: liste des tags artiste (TPE1), un par piste
+        albumartists: liste des tags artiste de l'album (TPE2) ou None
+        compilation_flags: liste des tags compilation (TCMP) ou None
+
+    Returns:
+        tuple (album_type, info) ; info = dict(nb_tracks, nb_artists, nb_groups, reason)
+    """
+    track_names = [frozenset(normalize_artist_names(a)) for a in artists]
+    track_names = [n for n in track_names if n]
+    distinct_sets = set(track_names)
+
+    # Regroupement : deux pistes sont dans le meme groupe si elles partagent un nom d'artiste
+    # (fusion repetee jusqu'a stabilite, independante de l'ordre des pistes)
+    groups: List[set] = [set(n) for n in distinct_sets]
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if groups[i] & groups[j]:
+                    groups[i] |= groups.pop(j)
+                    merged_any = True
+                    break
+            if merged_any:
+                break
+    # Noms presents dans plusieurs artistes distincts : ce sont eux qui relient les pistes
+    name_counts: Dict[str, int] = {}
+    for names in distinct_sets:
+        for name in names:
+            name_counts[name] = name_counts.get(name, 0) + 1
+    shared_names = sorted(n for n, c in name_counts.items() if c > 1)
+
+    info = {
+        "nb_tracks": len(artists),
+        "nb_artists": len(distinct_sets),
+        "nb_groups": len(groups),
+        "reason": "",
+    }
+
+    # 1 - indications explicites de compilation
+    for aa in albumartists or []:
+        if isinstance(aa, str) and aa.strip().casefold() in _VARIOUS_NAMES:
+            info["reason"] = f"artiste de l'album = '{aa.strip()}'"
+            return ALBUM_TYPE_COMPILATION, info
+    for flag in compilation_flags or []:
+        if isinstance(flag, str) and flag.strip().split("/")[0] == "1":
+            info["reason"] = "tag Compilation = 1"
+            return ALBUM_TYPE_COMPILATION, info
+
+    # 2 - analyse des artistes des pistes
+    if not track_names:
+        info["reason"] = "aucun artiste renseigne dans les fichiers (artiste pris sur Discogs)"
+        return ALBUM_TYPE_NORMAL, info
+    if len(groups) >= 3:
+        info["reason"] = f"{len(groups)} groupes d'artistes sans rapport"
+        return ALBUM_TYPE_COMPILATION, info
+    if len(distinct_sets) >= 2:
+        info["reason"] = f"{len(distinct_sets)} artistes differents"
+        if len(distinct_sets) >= 3 and shared_names:
+            # explique pourquoi on n'atteint pas 3 groupes sans rapport
+            info["reason"] += (
+                f" regroupes en {len(groups)} groupe(s) par des noms communs : "
+                + ", ".join(shared_names[:8])
+            )
+        return ALBUM_TYPE_MULTI, info
+    info["reason"] = "un seul artiste pour toutes les pistes"
+    return ALBUM_TYPE_NORMAL, info
+
+
+def detect_album_type_from_folder(folder):
+    """Lit les tags artiste / artiste d'album / compilation des MP3 d'un dossier
+    (sous-dossiers inclus) et retourne (album_type, info) via detect_album_type().
+    """
+    artists, albumartists, flags = [], [], []
+    for root, _, files in os.walk(folder):
+        for filename in sorted(files):
+            if not filename.lower().endswith(".mp3"):
+                continue
+            fp = os.path.join(root, filename)
+            try:
+                tags = EasyID3(fp)
+            except Exception:
+                tags = {}
+            artists.append((tags.get("artist") or [""])[0])
+            albumartists.append((tags.get("albumartist") or [""])[0])
+            flags.append((tags.get("compilation") or [""])[0])
+    return detect_album_type(artists, albumartists, flags)
 
 
 # V2.5.6  Calcul UNIQUE de l'artiste du morceau et de l'artiste de l'album
@@ -1487,6 +1650,8 @@ def clean_release_id(release_id):
 # main
 def main():
 
+    global ALBUM_TYPE  # V2.6.0
+
     logging.debug(
         f"--- main() ---- Démarrage Mode Deboggage ON  -----------------------------------------"
     )
@@ -1578,6 +1743,19 @@ def main():
         f"--- main() - Artiste du morceau = '{ARTIST}' / "
         f"Artiste de l'album = '{ALBUM_ARTIST}'"
     )
+
+    # V2.6.0  Discogs indique "Various" --> COMPILATION (en plus de la detection sur les fichiers)
+    discogs_artists = release_data.get("artists")
+    if isinstance(discogs_artists, list) and discogs_artists and isinstance(discogs_artists[0], dict):
+        discogs_first = str(discogs_artists[0].get("name") or "").strip().casefold()
+        if discogs_first in _VARIOUS_NAMES and ALBUM_TYPE != ALBUM_TYPE_COMPILATION:
+            logging.info(
+                f"--- main() - Discogs indique '{discogs_artists[0].get('name')}' : "
+                f"type d'album {ALBUM_TYPE} --> {ALBUM_TYPE_COMPILATION}"
+            )
+            ALBUM_TYPE = ALBUM_TYPE_COMPILATION
+            ALBUM_TYPE_INFO["reason"] = "Discogs indique Various"
+            logging.info(f"--- main() - ALBUM_TYPE = {ALBUM_TYPE}")
 
     # V1.3.9 Issue #20 Track number is not correct
     # if len(audio_files) != len(release_data.get("tracklist", [])):
@@ -1759,6 +1937,24 @@ if __name__ == "__main__":
         level=numeric_level, format="%(asctime)s - %(levelname)s - %(message)s"
     )
     logging.debug(f"- Configuration du logging -  Done")
+
+    # V2.6.0  Mode detection seule : affiche le type d'album du dossier et quitte.
+    #         (print et non logging : la ligne est emise quel que soit --loglevel)
+    if args.DETECT_TYPE:
+        if not os.path.isdir(args.AUDIO_FOLDER):
+            logging.error(f"Le dossier specifie n'existe pas : {args.AUDIO_FOLDER}")
+            sys.exit(1)
+        _type, _info = detect_album_type_from_folder(args.AUDIO_FOLDER)
+        print(
+            f"ALBUM_TYPE = {_type} ({_info.get('reason', '')} - "
+            f"{_info.get('nb_artists', 0)} artiste(s) distinct(s) sur "
+            f"{_info.get('nb_tracks', 0)} fichier(s))"
+        )
+        sys.exit(0)
+    if not args.BARCODE:
+        sys.stderr.write("Erreur : le code-barre est obligatoire (sauf avec --detect-type)\n")
+        sys.exit(2)
+
     logging.info(
         f"------ Demarrage barcode {VERSION} -----------------------------------------"
     )
@@ -1794,6 +1990,14 @@ if __name__ == "__main__":
 
     #  V1.3.7 Set file permissions - Mettre les fichiers en Lesture/Ecriture pour tout le monde
     set_read_write_permissions(AUDIO_FOLDER)
+
+    # V2.6.0  Detection du type d'album sur les MP3 initiaux, AVANT toute modification de tags
+    ALBUM_TYPE, ALBUM_TYPE_INFO = detect_album_type_from_folder(AUDIO_FOLDER)
+    logging.info(
+        f"--- Detection du type d'album : ALBUM_TYPE = {ALBUM_TYPE} "
+        f"({ALBUM_TYPE_INFO.get('reason', '')} - {ALBUM_TYPE_INFO.get('nb_artists', 0)} artiste(s) "
+        f"distinct(s) sur {ALBUM_TYPE_INFO.get('nb_tracks', 0)} fichier(s))"
+    )
 
     # - Sauvegarder folder avant modification --> dossier MP3_SAVE
     AUDIO_FOLDER_SAVE = os.path.join(Path(AUDIO_FOLDER).parent, "MP3_SAVE")
