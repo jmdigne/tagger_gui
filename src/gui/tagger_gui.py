@@ -50,6 +50,16 @@ from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
 
+# V2.6.0  Type d'album (variable globale, utilisable par les traitements futurs du GUI).
+#   NORMAL / MULTI / COMPILATION, None tant que tagger.py ne l'a pas detecte.
+#   Toute la detection est faite dans tagger.py (detect_album_type) : le GUI se contente
+#   de lire la ligne "ALBUM_TYPE = ..." emise par tagger.py (execution normale ou --detect-type).
+ALBUM_TYPE: str | None = None
+ALBUM_TYPE_REASON: str = ""
+_ALBUM_TYPE_COLORS = {"NORMAL": "#2E7D32", "MULTI": "#E65100", "COMPILATION": "#7B1FA2"}
+# Ligne de log emise par tagger.py : "... ALBUM_TYPE = MULTI (...)"
+_ALBUM_TYPE_RE = re.compile(r"ALBUM_TYPE\s*=\s*(NORMAL|MULTI|COMPILATION)\b(?:\s*\((.*)\))?")
+
 
 # ---------------------------------------------------------------------------
 # Qualité audio – 5 niveaux ordonnés du meilleur au pire.
@@ -204,6 +214,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1400, 820)
         self._worker: _TaggerWorker | None = None
         self._quality_worker: _QualityWorker | None = None
+        # V2.6.0  Type d'album detecte par tagger.py AVANT tagging (None = a calculer depuis les tags)
+        self._tagger_album_type: str | None = None
+        self._tagger_album_reason: str = ""
 
         # tagger.py est dans src/ ; ce fichier est dans src/gui/
         self._script_path = os.path.normpath(
@@ -287,6 +300,8 @@ class MainWindow(QMainWindow):
         )
         self.btn_quality.setToolTip("Vérifier la qualité des fichiers MP3")
         self.btn_quality.clicked.connect(self._check_quality)
+        # V2.6.0  Nouveau dossier : la valeur detectee par tagger.py n'est plus valable
+        self.inp_folder.textChanged.connect(self._reset_tagger_album_type)
         folder_h.addWidget(self.inp_folder)
         folder_h.addWidget(btn_browse)
         folder_h.addWidget(self.btn_quality)
@@ -628,6 +643,7 @@ class MainWindow(QMainWindow):
             self.inp_token.setText(token)
 
         self.btn_run.setEnabled(False)
+        self._tagger_album_type = None  # V2.6.0
         self.log_edit.clear()
         self._append_log("<b style='color:#2196F3'>▶ Démarrage du tagger…</b>")
 
@@ -641,6 +657,12 @@ class MainWindow(QMainWindow):
         self._worker.start()
 
     def _on_log_line(self, line: str):
+        # V2.6.0  Memorise le type d'album detecte par tagger.py (derniere valeur emise)
+        m = _ALBUM_TYPE_RE.search(line)
+        if m:
+            self._tagger_album_type = m.group(1)
+            # la ligne de correction Discogs n'a pas de detail entre parentheses
+            self._tagger_album_reason = m.group(2) or "Discogs indique Various"
         esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         if "- ERROR -" in line:
@@ -680,6 +702,8 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(len(tracks))
         # V2.5.6  Contrôle de l'artiste de l'album (étiquette sous le tableau)
         inconsistent = self._update_albumartist_check(tracks)
+        # V2.6.0  Type d'album (affiche dans le Log)
+        self._update_album_type(tracks)
 
         for row, track in enumerate(tracks):
             # Colonnes 0-6 : fichier, N°, titre, artiste, artiste de l'album, album, genre
@@ -710,6 +734,73 @@ class MainWindow(QMainWindow):
             q_item.setBackground(QColor(bg))
             q_item.setForeground(QColor(fg))
             self.table.setItem(row, 7, q_item)
+
+    # V2.6.0  Type d'album ───────────────────────────────────────────
+    def _reset_tagger_album_type(self, _text: str = ""):
+        self._tagger_album_type = None
+
+    def _update_album_type(self, tracks: list[dict]):
+        """Memorise ALBUM_TYPE (variable globale) et l'affiche dans le Log.
+
+        Le type est toujours detecte par tagger.py :
+          - apres une execution du tagger : valeur detectee sur les MP3 initiaux
+            (lue dans son log ; les tags ayant ete reecrits depuis, un nouveau calcul
+            donnerait NORMAL) ;
+          - sinon : « tagger.py --detect-type » analyse les tags actuels du dossier.
+        """
+        global ALBUM_TYPE, ALBUM_TYPE_REASON
+        if not tracks:
+            return
+
+        if self._tagger_album_type:
+            ALBUM_TYPE = self._tagger_album_type
+            ALBUM_TYPE_REASON = self._tagger_album_reason
+            source = "détecté par tagger.py avant tagging"
+        else:
+            # Dossier pas encore tagué par cette session : tagger.py --detect-type
+            ALBUM_TYPE, ALBUM_TYPE_REASON = self._run_detect_type()
+            source = "détecté par tagger.py"
+            if ALBUM_TYPE is None:
+                return
+
+        color = _ALBUM_TYPE_COLORS.get(ALBUM_TYPE, "#212121")
+        reason = (
+            ALBUM_TYPE_REASON.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        )
+        self._append_log(
+            f"<b style='color:{color}'>♫ Type d'album : {ALBUM_TYPE}</b> "
+            f"({reason} – {source})"
+        )
+
+    def _run_detect_type(self) -> tuple[str | None, str]:
+        """Lance « tagger.py --detect-type -f <dossier> » et lit la ligne ALBUM_TYPE = ...
+
+        Retourne (type, raison) ou (None, "") en cas d'erreur (signalée dans le Log).
+        """
+        folder = self.inp_folder.text().strip()
+        try:
+            res = subprocess.run(
+                [sys.executable, self._script_path, "--detect-type", "-f", folder],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as exc:
+            self._append_log(
+                f"<b style='color:#e53935'>✗ Type d'album : lancement de tagger.py impossible ({exc})</b>"
+            )
+            return None, ""
+
+        m = _ALBUM_TYPE_RE.search(res.stdout or "")
+        if res.returncode != 0 or not m:
+            err = (res.stderr or res.stdout or "").strip().splitlines()
+            detail = err[-1] if err else f"code {res.returncode}"
+            detail = detail.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            self._append_log(
+                f"<b style='color:#e53935'>✗ Type d'album : détection impossible ({detail})</b>"
+            )
+            return None, ""
+        return m.group(1), (m.group(2) or "")
 
     # V2.5.6  Contrôle de l'artiste de l'album ───────────────────────
     @staticmethod
