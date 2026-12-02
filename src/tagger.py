@@ -88,6 +88,16 @@ options:
     V2.6.0  Detection du TYPE d'album (ALBUM_TYPE = NORMAL / MULTI / COMPILATION) avant tagging
             + option --detect-type : detecte uniquement le type d'album du dossier -f, l'affiche et quitte
             (utilisee par tagger_gui.py au rafraichissement du tableau)
+    V2.6.1  Traitement en fonction du TYPE d'album :
+            - detection : MULTI si l'artiste dominant couvre >= 60 % des pistes, sinon COMPILATION
+              (les regles explicites TPE2 / TCMP / Discogs 'Various' restent prioritaires)
+            - NORMAL      : comportement inchange (TPE1 = Discogs ou -i, TPE2 = TPE1 ou -A)
+            - MULTI       : TPE1 = artiste de chaque fichier ; TPE2 = -A, sinon -i, sinon artiste Discogs
+            - COMPILATION : TPE1 = artiste de chaque fichier ; TPE2 = -A, sinon 'VA' ; tag Compilation (TCMP) = 1
+            - MULTI / COMPILATION : -i n'est plus applique aux pistes ; piste sans artiste -> artiste Discogs de la piste,
+              sinon artiste principal de la release
+            - nom du repertoire final = '{Artiste album} -- {Album}' (ex : 'VA -- Titre')
+            - --detect-type emet aussi 'ALBUM_DOMINANT_ARTIST = ...' (lu par tagger_gui.py)
 """
 
 import shutil
@@ -127,7 +137,7 @@ import re
 # from unidecode import unidecode
 
 # --- Variable Globales -----------------------------------------------------------------------
-VERSION = "V2.6.0"
+VERSION = "V2.6.1"
 DISCOGS_API_URL = "https://api.discogs.com"
 # Le token Discogs n'est plus code en dur : il est fourni par la variable d'environnement
 # DISCOGS_TOKEN (cas du lancement depuis tagger_gui.py) ou TOKEN_DISCOGS (optionnelle) ou saisi via une boite de dialogue
@@ -164,6 +174,12 @@ ALBUM_TYPE_MULTI = "MULTI"
 ALBUM_TYPE_COMPILATION = "COMPILATION"
 ALBUM_TYPE = ALBUM_TYPE_NORMAL
 ALBUM_TYPE_INFO = {}  # details de la detection (nb d'artistes, raison...)
+# V2.6.1  Seuil MULTI : part des pistes couverte par l'artiste dominant (en dessous : COMPILATION)
+MULTI_DOMINANT_RATIO = 0.60
+# V2.6.1  Artiste de l'album d'une COMPILATION (tag TPE2 ET nom du repertoire)
+ALBUM_ARTIST_VA = "VA"
+# V2.6.1  Artiste (TPE1) de chaque fichier AVANT tagging : {chemin: artiste}
+ORIGINAL_ARTISTS = {}
 # Noms d'artiste d'album qui signalent une compilation
 _VARIOUS_NAMES = {"various", "various artists", "va", "v.a.", "divers", "artistes divers", "compilation"}
 # Separateurs de co-artistes : "A & B", "A feat. B", "A, B", "A et B"...
@@ -526,14 +542,14 @@ def format_artist_display(artist) -> str:
 def detect_album_type(artists, albumartists=None, compilation_flags=None):
     """Determine le type d'album a partir des tags des fichiers (un element par piste).
 
-    Regles :
+    Regles (V2.6.1) :
         1. COMPILATION si un artiste d'album vaut "Various Artists" / "VA" / ...,
            ou si le tag Compilation (TCMP) vaut 1 sur au moins une piste
-        2. sinon on regroupe les pistes qui partagent au moins un artiste :
-             - 3 groupes ou plus (au moins 3 morceaux avec des artistes
-               completement differents)          -> COMPILATION
-             - au moins 2 artistes differents    -> MULTI
-             - un seul artiste pour tout l'album -> NORMAL
+        2. sinon, parmi les pistes qui ont un artiste :
+             - un seul artiste pour tout l'album                      -> NORMAL
+             - au moins 2 artistes distincts, l'artiste dominant
+               (present sur le plus de pistes) couvre >= 60 % des pistes -> MULTI
+             - sinon (artistes majoritairement differents)            -> COMPILATION
         Les pistes sans artiste sont ignorees ; aucun artiste du tout -> NORMAL.
 
     Args:
@@ -542,37 +558,40 @@ def detect_album_type(artists, albumartists=None, compilation_flags=None):
         compilation_flags: liste des tags compilation (TCMP) ou None
 
     Returns:
-        tuple (album_type, info) ; info = dict(nb_tracks, nb_artists, nb_groups, reason)
+        tuple (album_type, info) ;
+        info = dict(nb_tracks, nb_artists, dominant_artist, dominant_ratio, reason)
+        (dominant_artist n'est renseigne que pour MULTI)
     """
     track_names = [frozenset(normalize_artist_names(a)) for a in artists]
     track_names = [n for n in track_names if n]
     distinct_sets = set(track_names)
 
-    # Regroupement : deux pistes sont dans le meme groupe si elles partagent un nom d'artiste
-    # (fusion repetee jusqu'a stabilite, independante de l'ordre des pistes)
-    groups: List[set] = [set(n) for n in distinct_sets]
-    merged_any = True
-    while merged_any:
-        merged_any = False
-        for i in range(len(groups)):
-            for j in range(i + 1, len(groups)):
-                if groups[i] & groups[j]:
-                    groups[i] |= groups.pop(j)
-                    merged_any = True
-                    break
-            if merged_any:
-                break
-    # Noms presents dans plusieurs artistes distincts : ce sont eux qui relient les pistes
+    # Forme d'affichage (casse d'origine) de chaque nom normalise
+    display: Dict[str, str] = {}
+    for a in artists:
+        if isinstance(a, str):
+            for part in _ARTIST_SPLIT_RE.split(a):
+                p = " ".join(part.split())
+                if p:
+                    display.setdefault(p.casefold(), p)
+
+    # Nombre de pistes ou chaque artiste (nom individuel) apparait
     name_counts: Dict[str, int] = {}
-    for names in distinct_sets:
+    for names in track_names:
         for name in names:
             name_counts[name] = name_counts.get(name, 0) + 1
-    shared_names = sorted(n for n, c in name_counts.items() if c > 1)
+    dominant_name = ""
+    dominant_ratio = 0.0
+    if name_counts:
+        # egalite : ordre alphabetique (resultat stable)
+        dominant_name = max(sorted(name_counts), key=lambda n: name_counts[n])
+        dominant_ratio = name_counts[dominant_name] / len(track_names)
 
     info = {
         "nb_tracks": len(artists),
         "nb_artists": len(distinct_sets),
-        "nb_groups": len(groups),
+        "dominant_artist": "",
+        "dominant_ratio": dominant_ratio,
         "reason": "",
     }
 
@@ -590,20 +609,24 @@ def detect_album_type(artists, albumartists=None, compilation_flags=None):
     if not track_names:
         info["reason"] = "aucun artiste renseigne dans les fichiers (artiste pris sur Discogs)"
         return ALBUM_TYPE_NORMAL, info
-    if len(groups) >= 3:
-        info["reason"] = f"{len(groups)} groupes d'artistes sans rapport"
-        return ALBUM_TYPE_COMPILATION, info
-    if len(distinct_sets) >= 2:
-        info["reason"] = f"{len(distinct_sets)} artistes differents"
-        if len(distinct_sets) >= 3 and shared_names:
-            # explique pourquoi on n'atteint pas 3 groupes sans rapport
-            info["reason"] += (
-                f" regroupes en {len(groups)} groupe(s) par des noms communs : "
-                + ", ".join(shared_names[:8])
-            )
+    if len(distinct_sets) == 1:
+        info["reason"] = "un seul artiste pour toutes les pistes"
+        return ALBUM_TYPE_NORMAL, info
+
+    pct = round(dominant_ratio * 100)
+    dominant_display = display.get(dominant_name, dominant_name)
+    if dominant_ratio >= MULTI_DOMINANT_RATIO:
+        info["dominant_artist"] = dominant_display
+        info["reason"] = (
+            f"{len(distinct_sets)} artistes differents, artiste dominant '{dominant_display}' "
+            f"sur {pct} % des pistes (seuil {round(MULTI_DOMINANT_RATIO * 100)} %)"
+        )
         return ALBUM_TYPE_MULTI, info
-    info["reason"] = "un seul artiste pour toutes les pistes"
-    return ALBUM_TYPE_NORMAL, info
+    info["reason"] = (
+        f"{len(distinct_sets)} artistes differents, artiste le plus frequent '{dominant_display}' "
+        f"sur {pct} % des pistes seulement (seuil {round(MULTI_DOMINANT_RATIO * 100)} %)"
+    )
+    return ALBUM_TYPE_COMPILATION, info
 
 
 def detect_album_type_from_folder(folder):
@@ -626,18 +649,115 @@ def detect_album_type_from_folder(folder):
     return detect_album_type(artists, albumartists, flags)
 
 
-# V2.5.6  Calcul UNIQUE de l'artiste du morceau et de l'artiste de l'album
-def compute_artists(release_data, interprete="default", album_artist_force="default"):
-    """
-    Calcule, en un seul endroit, l'artiste du morceau (tag ARTIST / TPE1) et
-    l'artiste de l'album (tag ALBUMARTIST / TPE2). Ces deux valeurs servent pour
-    les tags ID3 ET pour le nom du repertoire final.
+# V2.6.1  Artiste (TPE1) de chaque fichier AVANT tagging (apply_tags() efface les anciens tags)
+def read_original_artists(folder) -> Dict[str, str]:
+    """Retourne {chemin du MP3: tag artiste} pour les MP3 d'un dossier (sous-dossiers inclus).
 
-    Regles :
-        1. artiste du morceau = 1er artiste de la release Discogs
-        2. si l'option -i (interprete) est renseignee, elle remplace l'artiste du morceau
-        3. artiste de l'album = artiste du morceau (calcule aux etapes 1-2)
-        4. si l'option -A (artiste_album) est renseignee, elle remplace l'artiste de l'album
+    Les chemins sont ceux produits par tri_list_fichiers() (os.walk + join).
+    """
+    result: Dict[str, str] = {}
+    for root, _, files in os.walk(folder):
+        for filename in sorted(files):
+            if not filename.lower().endswith(".mp3"):
+                continue
+            fp = os.path.join(root, filename)
+            try:
+                tags = EasyID3(fp)
+            except Exception:
+                tags = {}
+            result[fp] = str((tags.get("artist") or [""])[0]).strip()
+    return result
+
+
+# V2.6.1  Artistes par piste indiques par Discogs (champ "artists" d'une piste)
+def rechercher_artistes_pistes(release_data, audio_files) -> Dict[int, str]:
+    """Retourne {index de piste (1..n): artistes Discogs de la piste, separes par ' & '}.
+
+    Discogs ne renseigne "artists" au niveau d'une piste que lorsqu'il differe de l'artiste de
+    la release (typiquement les compilations) : "" sinon. Meme logique d'index que
+    rechercher_compositeurs() (pistes et sous-pistes d'un index).
+    """
+
+    def _names(artists) -> str:
+        if not isinstance(artists, list):
+            return ""
+        names = []
+        for a in artists:
+            if isinstance(a, dict) and isinstance(a.get("name"), str):
+                # Discogs ajoute "(2)" aux homonymes : "Madonna (2)" -> "Madonna"
+                name = re.sub(r"\s*\(\d+\)$", "", a["name"].strip())
+                if name:
+                    names.append(name)
+        return " & ".join(names)
+
+    result = {i: "" for i in range(1, len(audio_files) + 1)}
+    idx = 0
+    for item in release_data.get("tracklist", []):
+        item_type = item.get("type_")
+        if item_type == "track":
+            idx += 1
+            if idx in result:
+                result[idx] = _names(item.get("artists"))
+        elif item_type == "index":
+            parent = _names(item.get("artists"))
+            for sub in item.get("sub_tracks", []):
+                idx += 1
+                if idx in result:
+                    result[idx] = _names(sub.get("artists")) or parent
+    return result
+
+
+# V2.6.1  Artiste (TPE1) d'une piste selon le type d'album
+def compute_track_artist(
+    album_type,
+    filepath,
+    track_number,
+    fallback_artist,
+    original_artists=None,
+    discogs_track_artists=None,
+) -> str:
+    """Retourne l'artiste (tag TPE1) a ecrire sur une piste.
+
+        NORMAL                : fallback_artist (Discogs ou -i), identique pour toutes les pistes
+        MULTI / COMPILATION   : 1. artiste du fichier avant tagging (normalise avec ' & ')
+                                2. sinon artiste Discogs de la piste
+                                3. sinon fallback_artist (artiste principal de la release)
+    """
+    if album_type == ALBUM_TYPE_NORMAL:
+        return fallback_artist
+    original = format_artist_display((original_artists or {}).get(filepath, ""))
+    if original:
+        return original
+    discogs_artist = ((discogs_track_artists or {}).get(track_number) or "").strip()
+    if discogs_artist:
+        return discogs_artist
+    return fallback_artist
+
+
+# V2.5.6  Calcul UNIQUE de l'artiste du morceau et de l'artiste de l'album
+# V2.6.1  ... en fonction du type d'album
+def compute_artists(
+    release_data,
+    interprete="default",
+    album_artist_force="default",
+    album_type=ALBUM_TYPE_NORMAL,
+):
+    """
+    Calcule, en un seul endroit, l'artiste principal (tag ARTIST / TPE1) et l'artiste de
+    l'album (tag ALBUMARTIST / TPE2). L'artiste de l'album sert pour le tag ID3 ET pour le
+    nom du repertoire final.
+
+    Regles selon le type d'album :
+        NORMAL :
+            artiste   = 1er artiste Discogs, remplace par -i s'il est renseigne
+            album     = artiste, remplace par -A s'il est renseigne
+        MULTI :
+            album     = -A, sinon -i, sinon 1er artiste Discogs
+            artiste   = 1er artiste Discogs (valeur de repli : l'artiste de chaque fichier est
+                        conserve piste par piste, voir compute_track_artist())
+        COMPILATION :
+            album     = -A, sinon "VA"
+            artiste   = 1er artiste Discogs (valeur de repli, idem MULTI) ; -i est ignore
 
     Une valeur forcee vide (ex : -i "") est ignoree avec un avertissement.
 
@@ -645,6 +765,7 @@ def compute_artists(release_data, interprete="default", album_artist_force="defa
         release_data: dictionnaire JSON de la release Discogs
         interprete: valeur de l'option -i ("default" si absente)
         album_artist_force: valeur de l'option -A ("default" si absente)
+        album_type: ALBUM_TYPE_NORMAL / ALBUM_TYPE_MULTI / ALBUM_TYPE_COMPILATION
 
     Returns:
         tuple (artist, album_artist) : deux chaines non vides
@@ -667,36 +788,60 @@ def compute_artists(release_data, interprete="default", album_artist_force="defa
             "--- compute_artists() - Aucun nom d'artiste dans les donnees Discogs de la release"
         )
 
-    # 2 - Option -i (interprete)
-    artist = discogs_artist
+    # 2 - Options -i et -A (valeur vide ignoree avec un avertissement)
+    forced_interprete = ""
     if interprete != "default":
-        forced = _clean(interprete)
-        if forced:
-            artist = forced
-        else:
+        forced_interprete = _clean(interprete)
+        if not forced_interprete:
             logging.warning(
                 "--- compute_artists() - Option -i (interprete) vide : ignoree"
             )
-
-    if not artist:
-        raise ValueError(
-            "Impossible de determiner l'artiste : la release Discogs n'en contient pas "
-            "et l'option -i (interprete) n'est pas renseignee. "
-            "Relancez avec -i \"Nom de l'artiste\" (ou avec un autre Release ID)."
-        )
-
-    # 3 et 4 - Artiste de l'album : par defaut = artiste du morceau, sauf option -A
-    album_artist = artist
+    forced_album_artist = ""
     if album_artist_force != "default":
-        forced = _clean(album_artist_force)
-        if forced:
-            album_artist = forced
-        else:
+        forced_album_artist = _clean(album_artist_force)
+        if not forced_album_artist:
             logging.warning(
                 "--- compute_artists() - Option -A (artiste de l'album) vide : ignoree"
             )
 
-    return artist, album_artist
+    error_msg = (
+        "Impossible de determiner l'artiste : la release Discogs n'en contient pas "
+        "et l'option -i (interprete) n'est pas renseignee. "
+        "Relancez avec -i \"Nom de l'artiste\" (ou avec un autre Release ID)."
+    )
+
+    # NORMAL : comportement historique
+    if album_type == ALBUM_TYPE_NORMAL:
+        artist = forced_interprete or discogs_artist
+        if not artist:
+            raise ValueError(error_msg)
+        return artist, (forced_album_artist or artist)
+
+    # MULTI : TPE2 = -A, sinon -i, sinon artiste Discogs ; -i ne s'applique pas aux pistes
+    if album_type == ALBUM_TYPE_MULTI:
+        album_artist = forced_album_artist or forced_interprete or discogs_artist
+        if not album_artist:
+            raise ValueError(error_msg)
+        if forced_interprete and not forced_album_artist:
+            logging.info(
+                "--- compute_artists() - Album MULTI : -i sert d'artiste de l'album "
+                "(l'artiste de chaque piste est conserve)"
+            )
+        elif forced_interprete:
+            logging.warning(
+                "--- compute_artists() - Album MULTI : -i ignore (-A impose l'artiste de l'album, "
+                "l'artiste de chaque piste est conserve)"
+            )
+        return (discogs_artist or album_artist), album_artist
+
+    # COMPILATION : TPE2 = -A, sinon "VA" ; -i ignore
+    if forced_interprete:
+        logging.warning(
+            "--- compute_artists() - Album COMPILATION : -i ignore "
+            "(l'artiste de chaque piste est conserve)"
+        )
+    album_artist = forced_album_artist or ALBUM_ARTIST_VA
+    return (discogs_artist or album_artist), album_artist
 
 
 # Recupere les donnees de la release de discosg
@@ -774,6 +919,9 @@ def prepare_new_tags(
         "composer": composer_dict[track_number],
         "website": release_data.get("uri"),
     }
+    # V2.6.1  Tag Compilation (TCMP = 1) pour les COMPILATION
+    if ALBUM_TYPE == ALBUM_TYPE_COMPILATION:
+        new_tags["compilation"] = "1"
     return new_tags
 
 
@@ -1729,21 +1877,6 @@ def main():
         )
         sys.exit(1)
 
-    # V2.5.6  Calcul unique de l'artiste du morceau et de l'artiste de l'album
-    #         (tags ID3 ET nom du repertoire final). En cas d'artiste introuvable,
-    #         arret avec un message clair AVANT toute modification de tags.
-    try:
-        ARTIST, ALBUM_ARTIST = compute_artists(
-            release_data, INTERPRETE, ALBUM_ARTIST_FORCE
-        )
-    except ValueError as e:
-        logging.error(f"--- main() - {e}")
-        sys.exit(1)
-    logging.info(
-        f"--- main() - Artiste du morceau = '{ARTIST}' / "
-        f"Artiste de l'album = '{ALBUM_ARTIST}'"
-    )
-
     # V2.6.0  Discogs indique "Various" --> COMPILATION (en plus de la detection sur les fichiers)
     discogs_artists = release_data.get("artists")
     if isinstance(discogs_artists, list) and discogs_artists and isinstance(discogs_artists[0], dict):
@@ -1756,6 +1889,30 @@ def main():
             ALBUM_TYPE = ALBUM_TYPE_COMPILATION
             ALBUM_TYPE_INFO["reason"] = "Discogs indique Various"
             logging.info(f"--- main() - ALBUM_TYPE = {ALBUM_TYPE}")
+
+    # V2.5.6  Calcul unique de l'artiste du morceau et de l'artiste de l'album
+    #         (tags ID3 ET nom du repertoire final). En cas d'artiste introuvable,
+    #         arret avec un message clair AVANT toute modification de tags.
+    # V2.6.1  ... en fonction du type d'album (apres correction eventuelle par Discogs)
+    try:
+        ARTIST, ALBUM_ARTIST = compute_artists(
+            release_data, INTERPRETE, ALBUM_ARTIST_FORCE, ALBUM_TYPE
+        )
+    except ValueError as e:
+        logging.error(f"--- main() - {e}")
+        sys.exit(1)
+    if ALBUM_TYPE == ALBUM_TYPE_NORMAL:
+        logging.info(
+            f"--- main() - Artiste du morceau = '{ARTIST}' / "
+            f"Artiste de l'album = '{ALBUM_ARTIST}'"
+        )
+    else:
+        logging.info(
+            f"--- main() - Album {ALBUM_TYPE} : artiste de chaque piste conserve "
+            f"(repli = '{ARTIST}') / Artiste de l'album = '{ALBUM_ARTIST}'"
+        )
+    # Artistes par piste indiques par Discogs (utilises si le fichier n'a pas d'artiste)
+    discogs_track_artists = rechercher_artistes_pistes(release_data, audio_files)
 
     # V1.3.9 Issue #20 Track number is not correct
     # if len(audio_files) != len(release_data.get("tracklist", [])):
@@ -1835,11 +1992,20 @@ def main():
         for i, filepath in enumerate(audio_file_sort_by_trackname, 1):
 
             logging.debug(f"--- main() - Modification en cours .... " + filepath)
+            # V2.6.1  Artiste de la piste : conserve en MULTI / COMPILATION
+            track_artist = compute_track_artist(
+                ALBUM_TYPE,
+                filepath,
+                i,
+                ARTIST,
+                ORIGINAL_ARTISTS,
+                discogs_track_artists,
+            )
             new_tags = prepare_new_tags(
                 release_data,
                 i,
                 total_tracks,
-                ARTIST,
+                track_artist,
                 ALBUM_TITLE,
                 complete_trackname_dict,
                 composers_dicts,
@@ -1950,6 +2116,7 @@ if __name__ == "__main__":
             f"{_info.get('nb_artists', 0)} artiste(s) distinct(s) sur "
             f"{_info.get('nb_tracks', 0)} fichier(s))"
         )
+        print(f"ALBUM_DOMINANT_ARTIST = {_info.get('dominant_artist', '')}")
         sys.exit(0)
     if not args.BARCODE:
         sys.stderr.write("Erreur : le code-barre est obligatoire (sauf avec --detect-type)\n")
@@ -1998,6 +2165,11 @@ if __name__ == "__main__":
         f"({ALBUM_TYPE_INFO.get('reason', '')} - {ALBUM_TYPE_INFO.get('nb_artists', 0)} artiste(s) "
         f"distinct(s) sur {ALBUM_TYPE_INFO.get('nb_tracks', 0)} fichier(s))"
     )
+    logging.info(
+        f"--- Detection du type d'album : ALBUM_DOMINANT_ARTIST = {ALBUM_TYPE_INFO.get('dominant_artist', '')}"
+    )
+    # V2.6.1  Artiste de chaque fichier AVANT tagging (apply_tags() efface les anciens tags)
+    ORIGINAL_ARTISTS = read_original_artists(AUDIO_FOLDER)
 
     # - Sauvegarder folder avant modification --> dossier MP3_SAVE
     AUDIO_FOLDER_SAVE = os.path.join(Path(AUDIO_FOLDER).parent, "MP3_SAVE")

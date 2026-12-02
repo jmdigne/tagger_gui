@@ -56,9 +56,18 @@ from mutagen.mp3 import MP3
 #   de lire la ligne "ALBUM_TYPE = ..." emise par tagger.py (execution normale ou --detect-type).
 ALBUM_TYPE: str | None = None
 ALBUM_TYPE_REASON: str = ""
+# V2.6.1  Artiste dominant detecte dans les fichiers (renseigne pour MULTI, "" sinon)
+ALBUM_DOMINANT_ARTIST: str = ""
 _ALBUM_TYPE_COLORS = {"NORMAL": "#2E7D32", "MULTI": "#E65100", "COMPILATION": "#7B1FA2"}
 # Ligne de log emise par tagger.py : "... ALBUM_TYPE = MULTI (...)"
 _ALBUM_TYPE_RE = re.compile(r"ALBUM_TYPE\s*=\s*(NORMAL|MULTI|COMPILATION)\b(?:\s*\((.*)\))?")
+# V2.6.1  Ligne emise par tagger.py : "ALBUM_DOMINANT_ARTIST = <artiste>" (peut etre vide)
+_ALBUM_DOMINANT_RE = re.compile(r"ALBUM_DOMINANT_ARTIST\s*=\s*(.*?)\s*$")
+# V2.6.1  Placeholders (texte grise) des champs Interprete / Artiste de l'album selon le type.
+#   Ils n'ecrasent jamais une valeur saisie par l'utilisateur.
+_PH_INTERPRETE_DEFAULT = "(optionnel)"
+_PH_ALBUMARTIST_DEFAULT = "(optionnel – sinon = interprète / artiste Discogs)"
+_PH_INTERPRETE_PER_TRACK = "(conservé par piste – artiste de chaque fichier)"
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +226,7 @@ class MainWindow(QMainWindow):
         # V2.6.0  Type d'album detecte par tagger.py AVANT tagging (None = a calculer depuis les tags)
         self._tagger_album_type: str | None = None
         self._tagger_album_reason: str = ""
+        self._tagger_album_dominant: str | None = None  # V2.6.1
 
         # tagger.py est dans src/ ; ce fichier est dans src/gui/
         self._script_path = os.path.normpath(
@@ -302,10 +312,19 @@ class MainWindow(QMainWindow):
         self.btn_quality.clicked.connect(self._check_quality)
         # V2.6.0  Nouveau dossier : la valeur detectee par tagger.py n'est plus valable
         self.inp_folder.textChanged.connect(self._reset_tagger_album_type)
+        # V2.6.1  Detection du type d'album quand la saisie du dossier est validee
+        #         (Entree / perte de focus) ; apres « … » : voir _browse_folder()
+        self.inp_folder.editingFinished.connect(self._on_folder_changed)
         folder_h.addWidget(self.inp_folder)
         folder_h.addWidget(btn_browse)
         folder_h.addWidget(self.btn_quality)
         form.addRow("Dossier audio :", folder_w)
+
+        # V2.6.1  Type d'album detecte par tagger.py (NORMAL / MULTI / COMPILATION)
+        self.lbl_album_type = QLabel("(non détecté)")
+        self.lbl_album_type.setWordWrap(True)
+        self.lbl_album_type.setStyleSheet("color:#999; font-style:italic;")
+        form.addRow("Type d'album :", self.lbl_album_type)
 
         # Niveau de log
         self.cmb_loglevel = QComboBox()
@@ -480,6 +499,8 @@ class MainWindow(QMainWindow):
         )
         if path:
             self.inp_folder.setText(path)
+            # V2.6.1  setText() n'emet pas editingFinished : detection explicite
+            self._on_folder_changed()
 
     def _on_refresh_clicked(self):
         """Bouton « Rafraîchir tableau » : vide la fenêtre Log puis rafraîchit le tableau.
@@ -644,6 +665,7 @@ class MainWindow(QMainWindow):
 
         self.btn_run.setEnabled(False)
         self._tagger_album_type = None  # V2.6.0
+        self._tagger_album_dominant = None  # V2.6.1
         self.log_edit.clear()
         self._append_log("<b style='color:#2196F3'>▶ Démarrage du tagger…</b>")
 
@@ -663,6 +685,10 @@ class MainWindow(QMainWindow):
             self._tagger_album_type = m.group(1)
             # la ligne de correction Discogs n'a pas de detail entre parentheses
             self._tagger_album_reason = m.group(2) or "Discogs indique Various"
+        # V2.6.1  Artiste dominant detecte par tagger.py (derniere valeur emise)
+        md = _ALBUM_DOMINANT_RE.search(line)
+        if md:
+            self._tagger_album_dominant = md.group(1)
         esc = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         if "- ERROR -" in line:
@@ -739,8 +765,22 @@ class MainWindow(QMainWindow):
     def _reset_tagger_album_type(self, _text: str = ""):
         self._tagger_album_type = None
 
+    def _on_folder_changed(self):
+        """V2.6.1  Dossier valide (Entree / perte de focus / bouton « … ») : detecte le type d'album."""
+        folder = self.inp_folder.text().strip()
+        if folder and os.path.isdir(folder) and _has_mp3(folder):
+            self._detect_album_type()
+        else:
+            self._set_album_type_display(None)
+
     def _update_album_type(self, tracks: list[dict]):
-        """Memorise ALBUM_TYPE (variable globale) et l'affiche dans le Log.
+        """Appelee a chaque rafraichissement du tableau (voir _detect_album_type)."""
+        if not tracks:
+            return
+        self._detect_album_type()
+
+    def _detect_album_type(self):
+        """Memorise ALBUM_TYPE (variable globale), l'affiche (Log + etiquette) et adapte les champs.
 
         Le type est toujours detecte par tagger.py :
           - apres une execution du tagger : valeur detectee sur les MP3 initiaux
@@ -748,19 +788,19 @@ class MainWindow(QMainWindow):
             donnerait NORMAL) ;
           - sinon : « tagger.py --detect-type » analyse les tags actuels du dossier.
         """
-        global ALBUM_TYPE, ALBUM_TYPE_REASON
-        if not tracks:
-            return
+        global ALBUM_TYPE, ALBUM_TYPE_REASON, ALBUM_DOMINANT_ARTIST
 
         if self._tagger_album_type:
             ALBUM_TYPE = self._tagger_album_type
             ALBUM_TYPE_REASON = self._tagger_album_reason
+            ALBUM_DOMINANT_ARTIST = self._tagger_album_dominant or ""
             source = "détecté par tagger.py avant tagging"
         else:
             # Dossier pas encore tagué par cette session : tagger.py --detect-type
-            ALBUM_TYPE, ALBUM_TYPE_REASON = self._run_detect_type()
+            ALBUM_TYPE, ALBUM_TYPE_REASON, ALBUM_DOMINANT_ARTIST = self._run_detect_type()
             source = "détecté par tagger.py"
             if ALBUM_TYPE is None:
+                self._set_album_type_display(None)
                 return
 
         color = _ALBUM_TYPE_COLORS.get(ALBUM_TYPE, "#212121")
@@ -771,11 +811,61 @@ class MainWindow(QMainWindow):
             f"<b style='color:{color}'>♫ Type d'album : {ALBUM_TYPE}</b> "
             f"({reason} – {source})"
         )
+        self._set_album_type_display(ALBUM_TYPE, ALBUM_TYPE_REASON, ALBUM_DOMINANT_ARTIST)
 
-    def _run_detect_type(self) -> tuple[str | None, str]:
-        """Lance « tagger.py --detect-type -f <dossier> » et lit la ligne ALBUM_TYPE = ...
+    def _set_album_type_display(
+        self, album_type: str | None, reason: str = "", dominant: str = ""
+    ):
+        """V2.6.1  Met a jour l'etiquette « Type d'album » et les placeholders des champs.
 
-        Retourne (type, raison) ou (None, "") en cas d'erreur (signalée dans le Log).
+        - NORMAL      : placeholders habituels.
+        - MULTI       : Interprete = « conserve par piste » ; Artiste de l'album = artiste Discogs
+                        de la release (ou -A / -i), l'artiste dominant des fichiers est indique.
+        - COMPILATION : Interprete = « conserve par piste » ; Artiste de l'album = « VA ».
+        Seuls les placeholders (texte grise) changent : une valeur saisie n'est jamais modifiee.
+        """
+        if album_type is None:
+            self.lbl_album_type.setText("(non détecté)")
+            self.lbl_album_type.setStyleSheet("color:#999; font-style:italic;")
+            self.lbl_album_type.setToolTip("")
+            ph_interprete = _PH_INTERPRETE_DEFAULT
+            ph_albumartist = _PH_ALBUMARTIST_DEFAULT
+            tip_interprete = ""
+        else:
+            color = _ALBUM_TYPE_COLORS.get(album_type, "#212121")
+            self.lbl_album_type.setText(album_type)
+            self.lbl_album_type.setStyleSheet(f"color:{color}; font-weight:bold;")
+            self.lbl_album_type.setToolTip(reason)
+            if album_type == "MULTI":
+                ph_interprete = _PH_INTERPRETE_PER_TRACK
+                ph_albumartist = "(sinon artiste Discogs de la release" + (
+                    f" – dominant dans les fichiers : {dominant})" if dominant else ")"
+                )
+                tip_interprete = (
+                    "Album MULTI : l'artiste de chaque piste est conservé. "
+                    "Si renseigné, l'interprète sert uniquement d'artiste de l'album."
+                )
+            elif album_type == "COMPILATION":
+                ph_interprete = _PH_INTERPRETE_PER_TRACK
+                ph_albumartist = "VA"
+                tip_interprete = (
+                    "Album COMPILATION : l'artiste de chaque piste est conservé "
+                    "(l'interprète saisi serait ignoré)."
+                )
+            else:  # NORMAL
+                ph_interprete = _PH_INTERPRETE_DEFAULT
+                ph_albumartist = _PH_ALBUMARTIST_DEFAULT
+                tip_interprete = ""
+        self.inp_interprete.setPlaceholderText(ph_interprete)
+        self.inp_interprete.setToolTip(tip_interprete)
+        self.inp_albumartist.setPlaceholderText(ph_albumartist)
+
+    def _run_detect_type(self) -> tuple[str | None, str, str]:
+        """Lance « tagger.py --detect-type -f <dossier> » et lit les lignes ALBUM_TYPE = ... /
+        ALBUM_DOMINANT_ARTIST = ...
+
+        Retourne (type, raison, artiste dominant) ou (None, "", "") en cas d'erreur
+        (signalée dans le Log).
         """
         folder = self.inp_folder.text().strip()
         try:
@@ -789,7 +879,7 @@ class MainWindow(QMainWindow):
             self._append_log(
                 f"<b style='color:#e53935'>✗ Type d'album : lancement de tagger.py impossible ({exc})</b>"
             )
-            return None, ""
+            return None, "", ""
 
         m = _ALBUM_TYPE_RE.search(res.stdout or "")
         if res.returncode != 0 or not m:
@@ -799,8 +889,13 @@ class MainWindow(QMainWindow):
             self._append_log(
                 f"<b style='color:#e53935'>✗ Type d'album : détection impossible ({detail})</b>"
             )
-            return None, ""
-        return m.group(1), (m.group(2) or "")
+            return None, "", ""
+        dominant = ""
+        for line in (res.stdout or "").splitlines():
+            md = _ALBUM_DOMINANT_RE.search(line)
+            if md:
+                dominant = md.group(1)
+        return m.group(1), (m.group(2) or ""), dominant
 
     # V2.5.6  Contrôle de l'artiste de l'album ───────────────────────
     @staticmethod
@@ -984,6 +1079,14 @@ def _collect_tracks(folder: str) -> list[dict]:
 
     tracks.sort(key=lambda t: t["_sort"])
     return tracks
+
+
+def _has_mp3(folder: str) -> bool:
+    """V2.6.1  True si le dossier (sous-dossiers inclus) contient au moins un fichier MP3."""
+    for _, _, files in os.walk(folder):
+        if any(f.lower().endswith(".mp3") for f in files):
+            return True
+    return False
 
 
 def _read_tagger_version(script_path: str) -> str:
