@@ -482,7 +482,7 @@ class MainWindow(QMainWindow):
             self.inp_folder.setText(path)
 
     def _on_refresh_clicked(self):
-        """Bouton « Rafraîchir tableau » : vide la fenêtre Log puis rafraîchit le tableau.
+        """Bouton « Rafraîchir tableau » : vide le Log puis rafraîchit le tableau et les images.
 
         V2.5.9  Slot dédié au clic uniquement : _refresh_table() reste appelée
         telle quelle par _on_finished() (le Log du tagger n'est donc pas effacé
@@ -495,6 +495,7 @@ class MainWindow(QMainWindow):
         self.log_edit.clear()
         self._append_log("<b style='color:#2196F3'>↻ Tableau rafraîchi</b>")
         self._refresh_table()
+        self._refresh_images()
 
     def _check_quality(self):
         """Bouton Qualité : analyse les MP3 du « Dossier audio » (résultats dans le Log)."""
@@ -876,12 +877,6 @@ class MainWindow(QMainWindow):
         img_files = sorted(
             f for f in os.listdir(folder) if f.lower().endswith(img_exts)
         )
-
-        if not img_files:
-            lbl = QLabel("Aucune image trouvée dans le dossier")
-            lbl.setStyleSheet("color:#999; font-style:italic;")
-            self._images_grid.addWidget(lbl, 0, 0)
-            return
 
         COLS = 3
         for idx, name in enumerate(img_files):
