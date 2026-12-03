@@ -43,9 +43,10 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QProxyStyle,
     QStyle,
+    QMenu,
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent
-from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont
+from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont, QKeySequence
 
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
@@ -265,6 +266,9 @@ class MainWindow(QMainWindow):
         self.log_edit.setReadOnly(True)
         self.log_edit.setMaximumHeight(180)
         self.log_edit.setFont(QFont("Courier", 9))
+        # V2.6.2  Menu contextuel du Log (clic droit), en français
+        self.log_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.log_edit.customContextMenuRequested.connect(self._show_log_context_menu)
         log_vbox.addWidget(self.log_edit)
         root.addWidget(log_group)
 
@@ -1035,6 +1039,95 @@ class MainWindow(QMainWindow):
 
         viewer.resize(pix.width() + 4, pix.height() + 4)
         viewer.exec()
+
+    # ── Menu contextuel du Log (V2.6.2) ───────────────────────────────
+    def _build_log_menu(self) -> QMenu:
+        """Menu : Copier, Exporter, Nettoyer, Sélectionner tout.
+
+        « Copier » et « Exporter » portent sur le texte en surbrillance :
+        ils sont grisés tant que rien n'est sélectionné.
+        """
+        menu = QMenu(self)
+        has_selection = self.log_edit.textCursor().hasSelection()
+        has_text = not self.log_edit.document().isEmpty()
+
+        act_copy = menu.addAction("Copier")
+        act_copy.setShortcut(QKeySequence.StandardKey.Copy)
+        act_copy.setEnabled(has_selection)
+        act_copy.triggered.connect(self._copy_log_selection)
+
+        act_export = menu.addAction("Exporter…")
+        act_export.setEnabled(has_selection)
+        act_export.triggered.connect(self._export_log_selection)
+
+        act_clear = menu.addAction("Nettoyer")
+        act_clear.setEnabled(has_text)
+        act_clear.triggered.connect(self.log_edit.clear)
+
+        menu.addSeparator()
+
+        act_select_all = menu.addAction("Sélectionner tout")
+        act_select_all.setShortcut(QKeySequence.StandardKey.SelectAll)
+        act_select_all.setEnabled(has_text)
+        act_select_all.triggered.connect(self.log_edit.selectAll)
+
+        return menu
+
+    def _show_log_context_menu(self, pos):
+        menu = self._build_log_menu()
+        menu.exec(self.log_edit.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _selected_log_text(self) -> str:
+        """Texte brut (sans couleurs ni HTML) de la sélection du Log."""
+        return self.log_edit.textCursor().selection().toPlainText()
+
+    def _copy_log_selection(self):
+        text = self._selected_log_text()
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def _export_log_selection(self):
+        """Enregistre la sélection du Log dans un fichier texte (UTF-8)."""
+        # Lu avant l'ouverture du sélecteur : le Log peut évoluer entre-temps
+        text = self._selected_log_text()
+        if not text:
+            return
+
+        path = self._ask_export_path()
+        if not path:
+            return  # annulé par l'utilisateur
+
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text.rstrip("\n") + "\n")
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Exporter le Log", f"Impossible d'écrire le fichier :\n{exc}"
+            )
+            return
+
+        self.statusBar().showMessage(f"Log exporté : {path}", 5000)
+
+    def _ask_export_path(self) -> str:
+        """Sélecteur de fichier ouvert sur le « Dossier audio » ("" si annulé).
+
+        Si ce dossier n'existe plus (renommé par le tagger, par exemple),
+        le sélecteur s'ouvre sur le premier dossier parent existant.
+        """
+        folder = self.inp_folder.text().strip()
+        folder = os.path.abspath(folder) if folder else os.path.expanduser("~")
+        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+            folder = os.path.dirname(folder)
+
+        dialog = QFileDialog(self, "Exporter le Log", folder)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilters(["Fichiers texte (*.txt)", "Tous les fichiers (*)"])
+        dialog.setDefaultSuffix("txt")  # extension ajoutée si non saisie
+        dialog.selectFile("tagger_log.txt")
+        if not dialog.exec():
+            return ""
+        return dialog.selectedFiles()[0]
 
     # ── Helper ────────────────────────────────────────────────────────
     def _append_log(self, html: str):
