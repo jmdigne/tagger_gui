@@ -98,6 +98,7 @@ options:
               sinon artiste principal de la release
             - nom du repertoire final = '{Artiste album} -- {Album}' (ex : 'VA -- Titre')
             - --detect-type emet aussi 'ALBUM_DOMINANT_ARTIST = ...' (lu par tagger_gui.py)
+    V2.6.2  Add Log window save and clear menus
 """
 
 import shutil
@@ -137,7 +138,7 @@ import re
 # from unidecode import unidecode
 
 # --- Variable Globales -----------------------------------------------------------------------
-VERSION = "V2.6.1"
+VERSION = "V2.6.2"
 DISCOGS_API_URL = "https://api.discogs.com"
 # Le token Discogs n'est plus code en dur : il est fourni par la variable d'environnement
 # DISCOGS_TOKEN (cas du lancement depuis tagger_gui.py) ou TOKEN_DISCOGS (optionnelle) ou saisi via une boite de dialogue
