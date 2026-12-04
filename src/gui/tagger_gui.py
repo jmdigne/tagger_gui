@@ -45,8 +45,8 @@ from PyQt6.QtWidgets import (
     QStyle,
     QMenu,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent
-from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont, QKeySequence
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent, QTimer
+from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont, QKeySequence, QTextCursor
 
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
@@ -216,6 +216,51 @@ class _ClickableLabel(QLabel):
 
 
 # ---------------------------------------------------------------------------
+# V2.6.4  Fenêtre Log détachée (menu contextuel « Agrandir »)
+# ---------------------------------------------------------------------------
+class _LogWindow(QDialog):
+    """Fenêtre non modale affichant une copie synchronisée du Log.
+
+    Son contenu initial est un clone du document du panneau « Log » ; la suite
+    est tenue à jour par MainWindow (_append_log / _clear_log).
+    """
+
+    def __init__(self, source: QTextEdit, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Log")
+        self.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint, True)
+        self.resize(1100, 700)
+
+        layout = QVBoxLayout(self)
+
+        self.view = QTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        # Document propre à cette fenêtre : un document partagé imposerait la même
+        # largeur de retour à la ligne aux deux vues.
+        self.view.setDocument(source.document().clone(self.view))
+        self.view.setFont(source.font())
+        self.view.setLineWrapMode(source.lineWrapMode())
+        layout.addWidget(self.view)
+
+        # Bouton « Fermer » dans le coin inférieur droit
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.btn_close = QPushButton("Fermer")
+        self.btn_close.setAutoDefault(False)
+        self.btn_close.clicked.connect(self.close)
+        buttons.addWidget(self.btn_close)
+        layout.addLayout(buttons)
+
+    def scroll_to_end(self):
+        """Affiche les dernières lignes (à appeler une fois la fenêtre visible)."""
+        self.view.moveCursor(QTextCursor.MoveOperation.End)
+        self.view.ensureCursorVisible()
+        bar = self.view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+
+# ---------------------------------------------------------------------------
 # Fenêtre principale
 # ---------------------------------------------------------------------------
 class MainWindow(QMainWindow):
@@ -224,6 +269,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1400, 820)
         self._worker: _TaggerWorker | None = None
         self._quality_worker: _QualityWorker | None = None
+        # V2.6.4  Fenêtre Log détachée (None tant qu'elle n'est pas ouverte)
+        self._log_window: _LogWindow | None = None
         # V2.6.0  Type d'album detecte par tagger.py AVANT tagging (None = a calculer depuis les tags)
         self._tagger_album_type: str | None = None
         self._tagger_album_reason: str = ""
@@ -517,7 +564,7 @@ class MainWindow(QMainWindow):
         if self._quality_worker is not None and self._quality_worker.isRunning():
             return  # analyse qualité en cours : on ne touche pas au Log
 
-        self.log_edit.clear()
+        self._clear_log()
         self._append_log("<b style='color:#2196F3'>↻ Tableau rafraîchi</b>")
         self._refresh_table()
 
@@ -531,7 +578,7 @@ class MainWindow(QMainWindow):
         )
 
         # Tableau aligné : pas de retour à la ligne automatique dans le Log
-        self.log_edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._set_log_wrap_mode(QTextEdit.LineWrapMode.NoWrap)
         self.btn_quality.setEnabled(False)
 
         self._quality_worker = _QualityWorker(self.inp_folder.text().strip())
@@ -550,11 +597,11 @@ class MainWindow(QMainWindow):
         else:
             color = "#212121"
         # <pre> : conserve les espaces, donc l'alignement du tableau
-        self.log_edit.append(f"<pre style='margin:0; color:{color}'>{esc}</pre>")
+        self._append_log(f"<pre style='margin:0; color:{color}'>{esc}</pre>")
 
     def _on_quality_done(self, rc: int):
         self.btn_quality.setEnabled(True)
-        self.log_edit.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self._set_log_wrap_mode(QTextEdit.LineWrapMode.WidgetWidth)
 
     def _resolve_genre(self) -> str | None:
         """Valide le genre saisi.
@@ -670,7 +717,7 @@ class MainWindow(QMainWindow):
         self.btn_run.setEnabled(False)
         self._tagger_album_type = None  # V2.6.0
         self._tagger_album_dominant = None  # V2.6.1
-        self.log_edit.clear()
+        self._clear_log()
         self._append_log("<b style='color:#2196F3'>▶ Démarrage du tagger…</b>")
 
         # Environnement : on propage le token via une var env
@@ -706,7 +753,7 @@ class MainWindow(QMainWindow):
         else:
             color = "#212121"
 
-        self.log_edit.append(f"<span style='color:{color}'>{esc}</span>")
+        self._append_log(f"<span style='color:{color}'>{esc}</span>")
 
     def _on_finished(self, rc: int):
         self.btn_run.setEnabled(True)
@@ -1041,56 +1088,67 @@ class MainWindow(QMainWindow):
         viewer.exec()
 
     # ── Menu contextuel du Log (V2.6.2) ───────────────────────────────
-    def _build_log_menu(self) -> QMenu:
-        """Menu : Copier, Exporter, Nettoyer, Sélectionner tout.
+    def _build_log_menu(self, view: QTextEdit | None = None) -> QMenu:
+        """Menu : Copier, Exporter, Nettoyer, Agrandir, Sélectionner tout.
+
+        V2.6.4  « view » est la vue sur laquelle porte le menu : panneau « Log »
+        (par défaut) ou fenêtre détachée.
 
         « Copier » et « Exporter » portent sur le texte en surbrillance :
         ils sont grisés tant que rien n'est sélectionné.
         """
-        menu = QMenu(self)
-        has_selection = self.log_edit.textCursor().hasSelection()
-        has_text = not self.log_edit.document().isEmpty()
+        view = view or self.log_edit
+        menu = QMenu(view)
+        has_selection = view.textCursor().hasSelection()
+        has_text = not view.document().isEmpty()
 
         act_copy = menu.addAction("Copier")
         act_copy.setShortcut(QKeySequence.StandardKey.Copy)
         act_copy.setEnabled(has_selection)
-        act_copy.triggered.connect(self._copy_log_selection)
+        act_copy.triggered.connect(lambda: self._copy_log_selection(view))
 
         act_export = menu.addAction("Exporter…")
         act_export.setEnabled(has_selection)
-        act_export.triggered.connect(self._export_log_selection)
+        act_export.triggered.connect(lambda: self._export_log_selection(view))
 
         act_clear = menu.addAction("Nettoyer")
         act_clear.setEnabled(has_text)
-        act_clear.triggered.connect(self.log_edit.clear)
+        act_clear.triggered.connect(self._clear_log)
+
+        # V2.6.4  Grisé dans la fenêtre détachée : elle est déjà ouverte
+        act_enlarge = menu.addAction("Agrandir")
+        act_enlarge.setEnabled(view is self.log_edit)
+        act_enlarge.triggered.connect(self._open_log_window)
 
         menu.addSeparator()
 
         act_select_all = menu.addAction("Sélectionner tout")
         act_select_all.setShortcut(QKeySequence.StandardKey.SelectAll)
         act_select_all.setEnabled(has_text)
-        act_select_all.triggered.connect(self.log_edit.selectAll)
+        act_select_all.triggered.connect(view.selectAll)
 
         return menu
 
-    def _show_log_context_menu(self, pos):
-        menu = self._build_log_menu()
-        menu.exec(self.log_edit.viewport().mapToGlobal(pos))
+    def _show_log_context_menu(self, pos, view: QTextEdit | None = None):
+        view = view or self.log_edit
+        menu = self._build_log_menu(view)
+        menu.exec(view.viewport().mapToGlobal(pos))
         menu.deleteLater()
 
-    def _selected_log_text(self) -> str:
+    def _selected_log_text(self, view: QTextEdit | None = None) -> str:
         """Texte brut (sans couleurs ni HTML) de la sélection du Log."""
-        return self.log_edit.textCursor().selection().toPlainText()
+        view = view or self.log_edit
+        return view.textCursor().selection().toPlainText()
 
-    def _copy_log_selection(self):
-        text = self._selected_log_text()
+    def _copy_log_selection(self, view: QTextEdit | None = None):
+        text = self._selected_log_text(view)
         if text:
             QApplication.clipboard().setText(text)
 
-    def _export_log_selection(self):
+    def _export_log_selection(self, view: QTextEdit | None = None):
         """Enregistre la sélection du Log dans un fichier texte (UTF-8)."""
         # Lu avant l'ouverture du sélecteur : le Log peut évoluer entre-temps
-        text = self._selected_log_text()
+        text = self._selected_log_text(view)
         if not text:
             return
 
@@ -1103,7 +1161,7 @@ class MainWindow(QMainWindow):
                 fh.write(text.rstrip("\n") + "\n")
         except OSError as exc:
             QMessageBox.warning(
-                self, "Exporter le Log", f"Impossible d'écrire le fichier :\n{exc}"
+                view.window() if view else self, "Exporter le Log", f"Impossible d'écrire le fichier :\n{exc}"
             )
             return
 
@@ -1129,9 +1187,50 @@ class MainWindow(QMainWindow):
             return ""
         return dialog.selectedFiles()[0]
 
+    # ── Fenêtre Log détachée (V2.6.4) ─────────────────────────────────
+    def _open_log_window(self):
+        """Ouvre la fenêtre détachée, ou la ramène au premier plan si déjà ouverte."""
+        if self._log_window is None:
+            window = _LogWindow(self.log_edit, self)
+            window.view.customContextMenuRequested.connect(
+                lambda pos: self._show_log_context_menu(pos, window.view)
+            )
+            window.finished.connect(self._on_log_window_closed)
+            self._log_window = window
+            window.show()
+            # Différé : la mise en page n'est faite qu'après l'affichage
+            QTimer.singleShot(0, window.scroll_to_end)
+        else:
+            self._log_window.showNormal()
+        self._log_window.raise_()
+        self._log_window.activateWindow()
+
+    def _on_log_window_closed(self, _result: int = 0):
+        """Bouton « Fermer », touche Échap ou croix de la fenêtre."""
+        if self._log_window is not None:
+            self._log_window.deleteLater()
+            self._log_window = None
+
+    def _log_views(self) -> list[QTextEdit]:
+        """Vues du Log à tenir synchronisées."""
+        views = [self.log_edit]
+        if self._log_window is not None:
+            views.append(self._log_window.view)
+        return views
+
     # ── Helper ────────────────────────────────────────────────────────
+    # V2.6.4  Toute écriture dans le Log doit passer par ces trois méthodes
     def _append_log(self, html: str):
-        self.log_edit.append(html)
+        for view in self._log_views():
+            view.append(html)
+
+    def _clear_log(self):
+        for view in self._log_views():
+            view.clear()
+
+    def _set_log_wrap_mode(self, mode: QTextEdit.LineWrapMode):
+        for view in self._log_views():
+            view.setLineWrapMode(mode)
 
 
 # ---------------------------------------------------------------------------
