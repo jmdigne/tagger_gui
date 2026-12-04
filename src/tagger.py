@@ -140,11 +140,9 @@ import re
 # from unidecode import unidecode
 
 # --- Variable Globales -----------------------------------------------------------------------
-<<<<<<< HEAD
-VERSION = "V2.6.3"
-=======
+
 VERSION = "V2.6.4"
->>>>>>> develop
+
 DISCOGS_API_URL = "https://api.discogs.com"
 # Le token Discogs n'est plus code en dur : il est fourni par la variable d'environnement
 # DISCOGS_TOKEN (cas du lancement depuis tagger_gui.py) ou TOKEN_DISCOGS (optionnelle) ou saisi via une boite de dialogue
