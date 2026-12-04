@@ -85,7 +85,7 @@ Merge made by the 'ort' strategy.
 ```
 ##  ------ Push to main should be done using a pull request PR -----------------------
 ```bash
-$ git push
+$ git push 
 Énumération des objets: 1, fait.
 Décompte des objets: 100% (1/1), fait.
 Écriture des objets: 100% (1/1), 226 octets | 226.00 Kio/s, fait.
@@ -133,7 +133,8 @@ $ git commit -m "Fixed severe production problem"
 
 ## Finishing a hotfix branch Open a PR on Gthub in order to be able to merge develop and main (After approvalthe merge isn't done on Github !! ) 
 When finished, the bugfix needs to be merged back into main , but also needs to be merged back
-into develop , in order to safeguard that the bugfix is included in the next release as well. This is
+into develop , in order to safeguard that the bugfix is included in the next release as well. This isgit status
+
 completely similar to how release branches are finished.
 First, update master and tag the release.
 
