@@ -101,6 +101,7 @@ options:
     V2.6.2  Add Log window save and clear menus
     V2.6.4  Fix Issue #27 Enlarge Log Windows
     V2.6.5  Add /scripts/synchro_git.sh script
+    V2.6.6  Fix Issue #9 Cover display changes
 """
 
 import shutil
@@ -141,7 +142,7 @@ import re
 
 # --- Variable Globales -----------------------------------------------------------------------
 
-VERSION = "V2.6.5"
+VERSION = "V2.6.6"
 
 DISCOGS_API_URL = "https://api.discogs.com"
 # Le token Discogs n'est plus code en dur : il est fourni par la variable d'environnement

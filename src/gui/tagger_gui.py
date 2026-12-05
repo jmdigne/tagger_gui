@@ -45,8 +45,16 @@ from PyQt6.QtWidgets import (
     QStyle,
     QMenu,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent, QTimer
-from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont, QKeySequence, QTextCursor
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QPoint, QRect
+from PyQt6.QtGui import (
+    QColor,
+    QIcon,
+    QPixmap,
+    QPainter,
+    QFont,
+    QKeySequence,
+    QTextCursor,
+)
 
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
@@ -208,11 +216,169 @@ class _ClickableLabel(QLabel):
         super().__init__(parent)
         self._image_path = image_path
 
-    def event(self, ev: QEvent) -> bool:
-        if ev.type() == QEvent.Type.MouseButtonRelease:
+    # V2.6.6  Fix Issue #9 : l'appui ET le relâchement sont traités par la miniature
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            ev.accept()
+        else:
+            super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if (
+            ev.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(ev.position().toPoint())
+        ):
+            ev.accept()
             self.clicked.emit(self._image_path)
-            return True
-        return super().event(ev)
+        else:
+            super().mouseReleaseEvent(ev)
+
+
+# ---------------------------------------------------------------------------
+# V2.6.6  Fix Issue #9 : visionneuse d'image redimensionnable
+# ---------------------------------------------------------------------------
+_VIEWER_HEIGHT_RATIO = 0.80  # hauteur par défaut : 80 % de l'écran
+_VIEWER_MAX_WIDTH_RATIO = 0.95  # limite pour les images très larges (dos, livret)
+
+
+# V2.6.6  Boutons « < » et « > » superposés à l'image (grisés en butée)
+_NAV_WIDTH = 44
+_NAV_HEIGHT = 64
+_NAV_MARGIN = 8
+_NAV_STYLE = (
+    "QPushButton { background: rgba(0, 0, 0, 150); color: #ffffff;"
+    " border: 1px solid rgba(255, 255, 255, 180); border-radius: 6px;"
+    " font-size: 26px; font-weight: bold; }"
+    "QPushButton:hover { background: rgba(33, 150, 243, 220); }"
+    "QPushButton:disabled { background: rgba(128, 128, 128, 110);"
+    " color: rgba(210, 210, 210, 150); border-color: rgba(200, 200, 200, 90); }"
+)
+
+
+class _ScaledImage(QWidget):
+    """Dessine l'image à la taille du widget, en conservant ses proportions.
+
+    Contrairement à un QLabel avec setPixmap(), ce widget n'impose pas la taille
+    de l'image comme taille minimale : la fenêtre peut donc être réduite.
+    """
+
+    def __init__(self, pixmap: QPixmap, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self.setMinimumSize(150, 150)
+        # V2.6.6  Boutons de défilement, enfants du widget : ils sont SUR l'image
+        self.btn_prev = self._make_nav_button("<", "Image précédente")
+        self.btn_next = self._make_nav_button(">", "Image suivante")
+
+    def _make_nav_button(self, text: str, tooltip: str) -> QPushButton:
+        button = QPushButton(text, self)
+        button.setFixedSize(_NAV_WIDTH, _NAV_HEIGHT)
+        button.setToolTip(tooltip)
+        button.setAutoDefault(False)  # la touche Entrée ne doit pas le déclencher
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setStyleSheet(_NAV_STYLE)
+        return button
+
+    def set_pixmap(self, pixmap: QPixmap):
+        self._pixmap = pixmap
+        self._place_buttons()
+        self.update()
+
+    def image_rect(self) -> QRect:
+        """Zone du widget réellement occupée par l'image."""
+        size = self._pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = QRect(QPoint(0, 0), size)
+        target.moveCenter(self.rect().center())
+        return target
+
+    def _place_buttons(self):
+        """Bords gauche et droit de l'image, à mi-hauteur."""
+        rect = self.image_rect()
+        y = rect.center().y() - _NAV_HEIGHT // 2
+        self.btn_prev.move(rect.left() + _NAV_MARGIN, y)
+        self.btn_next.move(rect.right() + 1 - _NAV_MARGIN - _NAV_WIDTH, y)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._place_buttons()
+
+    def paintEvent(self, _ev):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(self.image_rect(), self._pixmap)
+
+
+class _ImageViewer(QDialog):
+    """Fenêtre non modale affichant une image, redimensionnable par ses coins.
+
+    V2.6.6  Les boutons « < » et « > » font défiler les images de l'album.
+    """
+
+    def __init__(
+        self,
+        image_paths: list[str],
+        index: int,
+        pixmap: QPixmap,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._paths = list(image_paths)
+        self._index = index
+        self.setWindowFlag(Qt.WindowType.Window)
+        self.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint, True)
+        # Poignée dans le coin inférieur droit, en plus des bords de la fenêtre
+        self.setSizeGripEnabled(True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.image = _ScaledImage(pixmap)
+        self.image.btn_prev.clicked.connect(lambda: self._step(-1))
+        self.image.btn_next.clicked.connect(lambda: self._step(1))
+        layout.addWidget(self.image)
+        self._update_controls()
+
+    @property
+    def image_path(self) -> str:
+        """Chemin de l'image actuellement affichée."""
+        return self._paths[self._index]
+
+    def _update_controls(self):
+        self.setWindowTitle(
+            f"{os.path.basename(self.image_path)} ({self._index + 1}/{len(self._paths)})"
+        )
+        self.image.btn_prev.setEnabled(self._index > 0)
+        self.image.btn_next.setEnabled(self._index < len(self._paths) - 1)
+
+    def _step(self, delta: int):
+        index = self._index + delta
+        if not 0 <= index < len(self._paths):
+            return
+        pixmap = QPixmap(self._paths[index])
+        if pixmap.isNull():
+            return  # fichier supprimé ou illisible depuis le chargement des miniatures
+        # Fenêtre non redimensionnée par l'utilisateur : chaque image reprend la
+        # taille par défaut. Sinon la taille choisie est conservée.
+        default_size = self.size() == self._default_size and not self.isMaximized()
+        self._index = index
+        self.image.set_pixmap(pixmap)
+        self._update_controls()
+        if default_size:
+            self.resize_for_screen(pixmap, self.screen().availableGeometry())
+
+    def resize_for_screen(self, pixmap: QPixmap, available: QRect):
+        """Taille initiale (80 % de la hauteur de l'écran) et centrage."""
+        size = pixmap.size().scaled(
+            QSize(
+                int(available.width() * _VIEWER_MAX_WIDTH_RATIO),
+                int(available.height() * _VIEWER_HEIGHT_RATIO),
+            ),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        self.resize(size)
+        self._default_size = self.size()  # taille réellement appliquée
+        frame = QRect(QPoint(0, 0), size)
+        frame.moveCenter(available.center())
+        self.move(frame.topLeft())
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +437,9 @@ class MainWindow(QMainWindow):
         self._quality_worker: _QualityWorker | None = None
         # V2.6.4  Fenêtre Log détachée (None tant qu'elle n'est pas ouverte)
         self._log_window: _LogWindow | None = None
+        # V2.6.6  Images affichées en miniatures et visionneuses ouvertes
+        self._image_paths: list[str] = []
+        self._image_viewers: list[_ImageViewer] = []
         # V2.6.0  Type d'album detecte par tagger.py AVANT tagging (None = a calculer depuis les tags)
         self._tagger_album_type: str | None = None
         self._tagger_album_reason: str = ""
@@ -456,7 +625,7 @@ class MainWindow(QMainWindow):
         self.btn_run.clicked.connect(self._run_tagger)
         vbox.addWidget(self.btn_run)
 
-        btn_refresh = QPushButton("↻  Rafraîchir tableau")
+        btn_refresh = QPushButton("↻  Rafraîchir ")
         btn_refresh.setFixedHeight(32)
         # V2.5.9  Le clic vide le Log puis rafraîchit le tableau
         btn_refresh.clicked.connect(self._on_refresh_clicked)
@@ -1009,19 +1178,26 @@ class MainWindow(QMainWindow):
 
     # ── Images ────────────────────────────────────────────────────────
     def _refresh_images(self):
+        # V2.6.6  Les fichiers ont pu changer : fermer les visionneuses ouvertes
+        for viewer in list(self._image_viewers):
+            viewer.close()
+
         # Vider les images précédentes
         while self._images_grid.count():
             w = self._images_grid.takeAt(0).widget()
             if w:
                 w.deleteLater()
+        self._image_paths = []
 
         folder = self.inp_folder.text().strip()
         if not folder or not os.path.isdir(folder):
             return
 
         img_exts = (".jpg", ".jpeg", ".png", ".bmp", ".gif")
+        # V2.6.6  Tri naturel : album_image_2 avant album_image_10
         img_files = sorted(
-            f for f in os.listdir(folder) if f.lower().endswith(img_exts)
+            (f for f in os.listdir(folder) if f.lower().endswith(img_exts)),
+            key=_natural_key,
         )
 
         COLS = 3
@@ -1035,6 +1211,7 @@ class MainWindow(QMainWindow):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+            self._image_paths.append(full_path)
             lbl = _ClickableLabel(full_path)
             lbl.setPixmap(thumb)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1049,38 +1226,39 @@ class MainWindow(QMainWindow):
 
     # ── Visionneuse image ─────────────────────────────────────────────
     def _open_image_viewer(self, image_path: str):
-        """Ouvre l'image dans une fenêtre séparée, redimensionnée pour l'écran."""
-        pix = QPixmap(image_path)
-        if pix.isNull():
-            return
+        """Ouvre l'image dans une fenêtre séparée (80 % de la hauteur de l'écran).
 
-        # Géométrie disponible de l'écran principal
-        screen_geom = QApplication.primaryScreen().availableGeometry()
-        max_w = screen_geom.width() - 40
-        max_h = screen_geom.height() - 40
-
-        # Scale l'image pour entrer dans l'écran en préservant le rapport
-        pix = pix.scaled(
-            QSize(max_w, max_h),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+        V2.6.6  Fenêtre non modale : plusieurs images peuvent être ouvertes à la
+        fois. Si une fenêtre affiche déjà cette image, elle revient au premier plan.
+        """
+        viewer = next(
+            (v for v in self._image_viewers if v.image_path == image_path), None
         )
+        if viewer is None:
+            pix = QPixmap(image_path)
+            if pix.isNull() or image_path not in self._image_paths:
+                return
 
-        # Fenêtre modale
-        viewer = QDialog(self)
-        viewer.setWindowTitle(os.path.basename(image_path))
-        viewer.setWindowFlag(Qt.WindowType.Window)
+            viewer = _ImageViewer(
+                self._image_paths, self._image_paths.index(image_path), pix, self
+            )
+            # Écran sur lequel se trouve la fenêtre principale
+            viewer.resize_for_screen(pix, self.screen().availableGeometry())
+            viewer.finished.connect(
+                lambda _result, v=viewer: self._on_image_viewer_closed(v)
+            )
+            self._image_viewers.append(viewer)
+            viewer.show()
+        else:
+            viewer.showNormal()
+        viewer.raise_()
+        viewer.activateWindow()
 
-        layout = QVBoxLayout(viewer)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        img_label = QLabel()
-        img_label.setPixmap(pix)
-        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(img_label)
-
-        viewer.resize(pix.width() + 4, pix.height() + 4)
-        viewer.exec()
+    def _on_image_viewer_closed(self, viewer: _ImageViewer):
+        """Croix de la fenêtre ou touche Échap : l'image pourra être rouverte."""
+        if viewer in self._image_viewers:
+            self._image_viewers.remove(viewer)
+            viewer.deleteLater()
 
     # ── Menu contextuel du Log (V2.6.2) ───────────────────────────────
     def _build_log_menu(self, view: QTextEdit | None = None) -> QMenu:
@@ -1266,6 +1444,11 @@ def _collect_tracks(folder: str) -> list[dict]:
 
     tracks.sort(key=lambda t: t["_sort"])
     return tracks
+
+
+def _natural_key(name: str) -> list:
+    """V2.6.6  Clé de tri : les nombres sont comparés comme des nombres."""
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
 
 
 def _has_mp3(folder: str) -> bool:
