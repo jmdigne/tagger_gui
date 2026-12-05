@@ -105,12 +105,24 @@ $ git merge --no-ff  develop
 $ git push -u origin main
 $ git pull
 Déjà à jour.
+```
+## Faire avancer `develop`** pour qu’elle pointe aussi sur le commit de merge (pour qu’elles soient strictement identiques) :
+
+git checkout develop
+git merge main
+git push origin develop
+
+## create tag for a release
+```bash
 $ git tag -a v1.0.0 -m "Version stable initiale"
 $ git show v1.0.0 
 $ git push origin v1.0.0   -- verify on github and create new release if appropriate
+
+```
+
 ++++++++ IMPORTANT ++++++
 ./dev/script/synchro_git.sh  #synchro main & develop branches
-```
+
 ## Creating the hotfix branch
 
 Hotfix branches are created from the main branch.
@@ -120,11 +132,12 @@ severe bug. But changes on develop are yet
 unstable. We may then branch off a hotfix branch and
 start fixing the problem:
 
-```bash
+```bash 
 $ git checkout -b hotfix-1.2.1 main
 Switched to a new branch "hotfix-1.2.1"
 
 Then, fix the bug and commit the fix in one or more separate commits.
+
 ```bash
 $ git commit -m "Fixed severe production problem"
 [hotfix-1.2.1 abbe5d6] Fixed severe production problem
