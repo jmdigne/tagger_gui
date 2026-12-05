@@ -166,3 +166,12 @@ Finally, remove the temporary branch:
 $ git branch -d hotfix-1.2.1
 Deleted branch hotfix-1.2.1 (was abbe5d6).
 ```
+
+
+## git: comment synchoniser les branches develop et main
+
+```bash
+git checkout main
+git merge develop --ff-only    # ne marche que si main peut avancer sans conflit
+git push origin main
+```
