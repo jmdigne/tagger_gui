@@ -175,3 +175,8 @@ git checkout main
 git merge develop --ff-only    # ne marche que si main peut avancer sans conflit
 git push origin main
 ```
+**Faire avancer `develop`** pour qu’elle pointe aussi sur le commit de merge (pour qu’elles soient strictement identiques) :
+
+git checkout develop
+git merge main
+git push origin develop
