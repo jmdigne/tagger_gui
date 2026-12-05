@@ -45,8 +45,16 @@ from PyQt6.QtWidgets import (
     QStyle,
     QMenu,
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent, QTimer
-from PyQt6.QtGui import QColor, QIcon, QPixmap, QFont, QKeySequence, QTextCursor
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer, QPoint, QRect
+from PyQt6.QtGui import (
+    QColor,
+    QIcon,
+    QPixmap,
+    QPainter,
+    QFont,
+    QKeySequence,
+    QTextCursor,
+)
 
 from mutagen.easyid3 import EasyID3
 from mutagen.mp3 import MP3
@@ -208,11 +216,80 @@ class _ClickableLabel(QLabel):
         super().__init__(parent)
         self._image_path = image_path
 
-    def event(self, ev: QEvent) -> bool:
-        if ev.type() == QEvent.Type.MouseButtonRelease:
+    # V2.6.6  Fix Issue #9 : l'appui ET le relâchement sont traités par la miniature
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            ev.accept()
+        else:
+            super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if (
+            ev.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(ev.position().toPoint())
+        ):
+            ev.accept()
             self.clicked.emit(self._image_path)
-            return True
-        return super().event(ev)
+        else:
+            super().mouseReleaseEvent(ev)
+
+
+# ---------------------------------------------------------------------------
+# V2.6.6  Fix Issue #9 : visionneuse d'image redimensionnable
+# ---------------------------------------------------------------------------
+_VIEWER_HEIGHT_RATIO = 0.80  # hauteur par défaut : 80 % de l'écran
+_VIEWER_MAX_WIDTH_RATIO = 0.95  # limite pour les images très larges (dos, livret)
+
+
+class _ScaledImage(QWidget):
+    """Dessine l'image à la taille du widget, en conservant ses proportions.
+
+    Contrairement à un QLabel avec setPixmap(), ce widget n'impose pas la taille
+    de l'image comme taille minimale : la fenêtre peut donc être réduite.
+    """
+
+    def __init__(self, pixmap: QPixmap, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self.setMinimumSize(150, 150)
+
+    def paintEvent(self, _ev):
+        size = self._pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = QRect(QPoint(0, 0), size)
+        target.moveCenter(self.rect().center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(target, self._pixmap)
+
+
+class _ImageViewer(QDialog):
+    """Fenêtre non modale affichant une image, redimensionnable par ses coins."""
+
+    def __init__(self, image_path: str, pixmap: QPixmap, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(os.path.basename(image_path))
+        self.setWindowFlag(Qt.WindowType.Window)
+        self.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint, True)
+        # Poignée dans le coin inférieur droit, en plus des bords de la fenêtre
+        self.setSizeGripEnabled(True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(_ScaledImage(pixmap))
+
+    def resize_for_screen(self, pixmap: QPixmap, available: QRect):
+        """Taille initiale (80 % de la hauteur de l'écran) et centrage."""
+        size = pixmap.size().scaled(
+            QSize(
+                int(available.width() * _VIEWER_MAX_WIDTH_RATIO),
+                int(available.height() * _VIEWER_HEIGHT_RATIO),
+            ),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+        self.resize(size)
+        frame = QRect(QPoint(0, 0), size)
+        frame.moveCenter(available.center())
+        self.move(frame.topLeft())
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +348,8 @@ class MainWindow(QMainWindow):
         self._quality_worker: _QualityWorker | None = None
         # V2.6.4  Fenêtre Log détachée (None tant qu'elle n'est pas ouverte)
         self._log_window: _LogWindow | None = None
+        # V2.6.6  Visionneuses d'images ouvertes (chemin de l'image -> fenêtre)
+        self._image_viewers: dict[str, _ImageViewer] = {}
         # V2.6.0  Type d'album detecte par tagger.py AVANT tagging (None = a calculer depuis les tags)
         self._tagger_album_type: str | None = None
         self._tagger_album_reason: str = ""
@@ -1009,6 +1088,10 @@ class MainWindow(QMainWindow):
 
     # ── Images ────────────────────────────────────────────────────────
     def _refresh_images(self):
+        # V2.6.6  Les fichiers ont pu changer : fermer les visionneuses ouvertes
+        for viewer in list(self._image_viewers.values()):
+            viewer.close()
+
         # Vider les images précédentes
         while self._images_grid.count():
             w = self._images_grid.takeAt(0).widget()
@@ -1049,38 +1132,36 @@ class MainWindow(QMainWindow):
 
     # ── Visionneuse image ─────────────────────────────────────────────
     def _open_image_viewer(self, image_path: str):
-        """Ouvre l'image dans une fenêtre séparée, redimensionnée pour l'écran."""
-        pix = QPixmap(image_path)
-        if pix.isNull():
-            return
+        """Ouvre l'image dans une fenêtre séparée (80 % de la hauteur de l'écran).
 
-        # Géométrie disponible de l'écran principal
-        screen_geom = QApplication.primaryScreen().availableGeometry()
-        max_w = screen_geom.width() - 40
-        max_h = screen_geom.height() - 40
+        V2.6.6  Fenêtre non modale : plusieurs images peuvent être ouvertes à la
+        fois. Un clic sur la miniature d'une image déjà ouverte ramène sa fenêtre
+        au premier plan.
+        """
+        viewer = self._image_viewers.get(image_path)
+        if viewer is None:
+            pix = QPixmap(image_path)
+            if pix.isNull():
+                return
 
-        # Scale l'image pour entrer dans l'écran en préservant le rapport
-        pix = pix.scaled(
-            QSize(max_w, max_h),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+            viewer = _ImageViewer(image_path, pix, self)
+            # Écran sur lequel se trouve la fenêtre principale
+            viewer.resize_for_screen(pix, self.screen().availableGeometry())
+            viewer.finished.connect(
+                lambda _result, path=image_path: self._on_image_viewer_closed(path)
+            )
+            self._image_viewers[image_path] = viewer
+            viewer.show()
+        else:
+            viewer.showNormal()
+        viewer.raise_()
+        viewer.activateWindow()
 
-        # Fenêtre modale
-        viewer = QDialog(self)
-        viewer.setWindowTitle(os.path.basename(image_path))
-        viewer.setWindowFlag(Qt.WindowType.Window)
-
-        layout = QVBoxLayout(viewer)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        img_label = QLabel()
-        img_label.setPixmap(pix)
-        img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(img_label)
-
-        viewer.resize(pix.width() + 4, pix.height() + 4)
-        viewer.exec()
+    def _on_image_viewer_closed(self, image_path: str):
+        """Croix de la fenêtre ou touche Échap : l'image pourra être rouverte."""
+        viewer = self._image_viewers.pop(image_path, None)
+        if viewer is not None:
+            viewer.deleteLater()
 
     # ── Menu contextuel du Log (V2.6.2) ───────────────────────────────
     def _build_log_menu(self, view: QTextEdit | None = None) -> QMenu:
